@@ -12,7 +12,7 @@
   // トップのフレームでなければ何もしない（理由は html.rs の PAGE_SCRIPTS）。
   if (window.top !== window) return;
   // ── 状態（配列がコメントの真実） ──────────────────────────────
-  var comments = [];      // { id, file, startLine, endLine, quote, body }
+  var comments = [];      // { id, file, raw, startLine, startNth, endLine, endNth, quote, body }
   var nextId = 1;
   var mode = false;       // コメントモードの ON/OFF（全モード共通・ファイル切替で保持）
   var opts = null;        // { getContainer, getFile }
@@ -93,17 +93,41 @@
   // ユニットの走査と行→ユニットの対応付けは common.js が持つ。読み位置の持ち回り
   // （raw ⇄ 通常の切替）も同じ規則で錨るので、実装を 2 つに分けない。
   var unitStart = MdCommon.unitStart;
-  var unitEnd = MdCommon.unitEnd;
+  var unitNth = MdCommon.unitNth;
   var allUnits = MdCommon.allUnits;
   var unitAtLine = MdCommon.unitAtLine;
+  var cmpPos = MdCommon.cmpPos;
+  var unitStartPos = MdCommon.unitStartPos;
+  var unitEndPos = MdCommon.unitEndPos;
 
-  // [startLine, endLine] に完全に収まるユニットのうち、他の対象ユニットに入れ子で
+  // ── 範囲（コメントが指す位置の始まりと終わり） ──────────────────
+  // 行だけでなく「その行で何番目のユニットか」も持つ。改行を入れずに出力された html は
+  // 1 行に見出しも段落も並ぶので、行だけだと行の途中の要素を指せない（#90）。
+  // 持ち方はコメント本体と同じ平らな { startLine, startNth, endLine, endNth }——一覧や
+  // 全部コピーは startLine / endLine をそのまま読む。比べるときだけ位置の形に組み直す。
+  // 番号の無い範囲（行の取れないコメント）は先頭へ寄せる。並べ替えで NaN を出さないため。
+  function rangeStart(r) { return { line: r.startLine || 0, nth: r.startNth || 1 }; }
+  function rangeEnd(r) { return { line: r.endLine || r.startLine || 0, nth: r.endNth || 1 }; }
+
+  // 2 ユニット（クリックなら同一）が張る範囲。
+  function rangeOf(u1, u2) {
+    var s1 = unitStartPos(u1), s2 = unitStartPos(u2);
+    var e1 = unitEndPos(u1), e2 = unitEndPos(u2);
+    var s = cmpPos(s1, s2) <= 0 ? s1 : s2;
+    var e = cmpPos(e1, e2) >= 0 ? e1 : e2;
+    return { startLine: s.line, startNth: s.nth, endLine: e.line, endNth: e.nth };
+  }
+
+  // 範囲 r に完全に収まるユニットのうち、他の対象ユニットに入れ子で
   // ない「トップレベル」だけを返す。引用テキストの二重取りを防ぐ。
   // units は allUnits() で事前取得した配列（毎回 querySelectorAll しないため）。
-  function unitsInRange(units, startLine, endLine) {
+  function unitsInRange(units, r) {
+    var rs = rangeStart(r), re = rangeEnd(r);
     var inRange = units.filter(function(u) {
-      var s = unitStart(u), e = unitEnd(u);
-      return s >= startLine && e <= endLine;
+      var us = unitStartPos(u);
+      // 終わりの位置（中のユニットを辿る）は、始まりが範囲に入るものだけで求める。
+      // ソース表示は 1 万行まで 1 行 1 ユニットなので、全部で求めると重い。
+      return cmpPos(us, rs) >= 0 && cmpPos(us, re) <= 0 && cmpPos(unitEndPos(u), re) <= 0;
     });
     var set = new Set(inRange);
     return inRange.filter(function(u) {
@@ -130,10 +154,9 @@
 
   // 2 ユニット（クリックなら同一）からコメント対象を組み立てる。
   function computeTarget(u1, u2) {
-    var startLine = Math.min(unitStart(u1), unitStart(u2));
-    var endLine = Math.max(unitEnd(u1), unitEnd(u2));
+    var r = rangeOf(u1, u2);
     var root = rootEl();
-    var units = root ? unitsInRange(allUnits(root), startLine, endLine) : [];
+    var units = root ? unitsInRange(allUnits(root), r) : [];
     if (!units.length) units = [u1];
     // 引用は 1 ユニット 1 行。中身が空になるユニットは落とすが、ソース表示の空行は
     // ソースの一部なので残す（詰めると引用と実際の行がずれる）。
@@ -143,7 +166,10 @@
       .join('\n');
     // アンカー（マーカー/ポップオーバーの基準）は開始行のユニット。
     var anchor = units[0];
-    return { startLine: startLine, endLine: endLine, quote: quote, anchorEl: anchor };
+    return {
+      startLine: r.startLine, startNth: r.startNth, endLine: r.endLine, endNth: r.endNth,
+      quote: quote, anchorEl: anchor
+    };
   }
 
   // ── コメント CRUD ─────────────────────────────────────────────
@@ -159,7 +185,9 @@
       // 単位、プレビューは段落単位なので、着地先が変わると指しているものも変わる）。
       raw: t.raw !== undefined ? t.raw : isRawView(),
       startLine: t.startLine,
+      startNth: t.startNth,   // 範囲の持ち方は「範囲」の節を参照
       endLine: t.endLine,
+      endNth: t.endNth,
       quote: t.quote,
       body: body
     });
@@ -182,18 +210,24 @@
     for (var i = 0; i < comments.length; i++) if (comments[i].id === id) return comments[i];
     return null;
   }
-  // 現在ファイルで、ユニットの行範囲と重なるコメント一覧（ホバープレビュー用）。
+  // 現在ファイルで、ユニットの範囲と重なるコメント一覧（ホバープレビュー用）。
   // 開始行だけで見ると、raw（1 行 1 ユニット）で段落の途中の行に付けたコメントが、
   // プレビュー側の段落ユニット（開始〜終了行）にホバーしても出てこない。
   function commentsCoveringUnit(u) {
-    var s = unitStart(u), e = unitEnd(u);
+    var us = unitStartPos(u), ue = unitEndPos(u);
     var file = currentFile();
     return comments.filter(function(c) {
-      var end = c.endLine || c.startLine;
-      return c.file === file && inCurrentView(c) && c.startLine <= e && end >= s;
-    // 行順に返す。大きなユニット（長いコードブロック等）に複数のコメントが重なるとき、
-    // e/x の対象（先頭）が追加順で変わらないようにする。
-    }).sort(function(a, b) { return a.startLine - b.startLine; });
+      if (c.file !== file || !inCurrentView(c)) return false;
+      return cmpPos(rangeStart(c), ue) <= 0 && cmpPos(rangeEnd(c), us) >= 0;
+    // 先頭が e / x の対象になる。このユニットの中から始まるコメントを、外側の入れ物
+    // （セルに対する表の行）に付いたものより先にする——いま枠が乗っているのはこのユニット。
+    // その中では位置順にして、大きなユニット（長いコードブロック等）に複数のコメントが
+    // 重なるときに追加順で変わらないようにする。
+    }).sort(function(a, b) {
+      var ai = cmpPos(rangeStart(a), us) >= 0, bi = cmpPos(rangeStart(b), us) >= 0;
+      if (ai !== bi) return ai ? -1 : 1;
+      return cmpPos(rangeStart(a), rangeStart(b));
+    });
   }
 
   // ── ジャンプ（パネル項目 → 本文の file:line） ─────────────────
@@ -215,8 +249,9 @@
     if (mode) landKbCursor(u);
     return u;
   }
-  // 現在ファイル内の行までスクロール＆点滅。見つかった要素を返す。
-  function scrollToLine(line) { return landOn(unitAtLine(rootEl(), line)); }
+  // コメント（または入力欄の的）の開始位置のユニット。同じ行に並んだユニットからは
+  // 付けたときの番号のものを選ぶ。
+  function startUnitOf(c) { return unitAtLine(rootEl(), c.startLine, null, c.startNth); }
 
   // 差分（⌘D）が出ているか。行の錨を持たないので、出たままでは着地できない。
   function diffShown() { return !!(window.MdDiff && MdDiff.isActive && MdDiff.isActive()); }
@@ -265,7 +300,7 @@
       if (tries > 0) { setTimeout(function() { landWhenReady(c, tries - 1, gen, st); }, 60); return; }
       // 待っても揃わないとき（巨大ファイルで行ユニットを作らない等）は、いま出ている
       // 表示のいちばん近いユニットへ落とす。何も出ないより位置が分かる方がよい。
-      if (currentFile() === c.file) scrollToLine(c.startLine);
+      if (currentFile() === c.file) landOn(startUnitOf(c));
     };
     if (currentFile() !== c.file) return next();
     if (st.waitGen !== null && bodyGen() <= st.waitGen) return next();   // まだ前の本文
@@ -274,7 +309,7 @@
       st.switched = true;
       if (applyView(c)) { st.waitGen = bodyGen(); return next(); }
     }
-    var u = unitAtLine(rootEl(), c.startLine);
+    var u = startUnitOf(c);
     if (u && viewSettled(c, u)) { landOn(u); return; }
     next();
   }
@@ -335,7 +370,7 @@
   function editCurrent() {
     var c = currentComment();
     if (!c) { toast('編集するコメントがありません'); return; }
-    var anchor = (c.file === currentFile()) ? unitAtLine(rootEl(), c.startLine) : null;
+    var anchor = (c.file === currentFile()) ? startUnitOf(c) : null;
     if (anchor && viewSettled(c, anchor)) { openEditPopover(anchor, c); return; }
     // 同じファイル・同じ表示のまま錨が無い（行が消えた / 巨大ファイルで行ユニットを作らない）
     // なら、待っても出てこないのでその場で錨無しで開く。
@@ -348,7 +383,7 @@
     (function waitEdit() {
       if (myGen !== jumpGen) return;   // 追い越された
       if (c.file === currentFile()) {
-        var a = unitAtLine(rootEl(), c.startLine);
+        var a = startUnitOf(c);
         if (a && viewSettled(c, a)) { openEditPopover(a, c); return; }
       }
       if (tries-- > 0) { setTimeout(waitEdit, 60); return; }
@@ -403,9 +438,9 @@
       // インライン埋め込みはモード中だけ。錨の要素 -> そこに出すコメント配列。
       var embedSlots = mode ? new Map() : null;
       fileComments.forEach(function(c) {
-        var units = unitsInRange(all, c.startLine, c.endLine);
+        var units = unitsInRange(all, c);
         if (!units.length) {
-          var one = unitAtLine(root, c.startLine, all);
+          var one = unitAtLine(root, c.startLine, all, c.startNth);
           if (one) units = [one];
         }
         units.forEach(function(u) { host.paint(u, 'marked', true); });
@@ -477,7 +512,8 @@
         if (!canAnchor()) {
           clearKb();
         } else if (kbCursor && !root.contains(kbCursor)) {
-          var reU = root.querySelector('[data-src-line="' + kbCursor.dataset.srcLine + '"]');
+          // 同じ位置のユニットへ戻す（その番号が無くなっていれば同じ行へ）。
+          var reU = unitAtLine(root, unitStart(kbCursor), null, unitNth(kbCursor));
           if (reU) { kbCursor = null; landKbCursor(reU); }
           else { clearKb(); initKbCursor(); }
         } else if (!kbCursor) {
@@ -510,7 +546,7 @@
     if (away) return;
     // 同じファイルに居る。本文は作り直されているので、同じ行のユニットへ錨を張り直す。
     var u = popoverTarget && popoverTarget.startLine
-      ? unitAtLine(rootEl(), popoverTarget.startLine) : null;
+      ? startUnitOf(popoverTarget) : null;
     // 見つからないなら位置を触らない。外れた要素の矩形は全部 0 なので、測り直すと
     // 入力欄が左上へ飛ぶ（退避中に対象の行が消えた・巨大ソースで行ユニットが無い）。
     if (!u) return;
@@ -549,7 +585,7 @@
         // 錨が宙に浮いてスクロール追従が壊れる。範囲の最後のユニット（＝埋め込みの
         // 直前）なら位置はほぼ同じままで、バッジ/一覧の編集と同じ耐久性になる。
         var units = markEls[c.id];
-        var anchor = (units && units[units.length - 1]) || unitAtLine(rootEl(), c.startLine);
+        var anchor = (units && units[units.length - 1]) || startUnitOf(c);
         openEditPopover(anchor, c);
       });
       var del = document.createElement('button');
@@ -851,7 +887,7 @@
       edit.textContent = '編集';
       edit.addEventListener('click', function(e) {
         e.stopPropagation();  // 項目クリック（ジャンプ）を発火させない
-        var anchor = unitAtLine(rootEl(), c.startLine);
+        var anchor = startUnitOf(c);
         if (c.file === currentFile() && anchor) {
           anchor.scrollIntoView({ block: 'center' });
           openEditPopover(anchor, c);
@@ -871,7 +907,7 @@
       // 一覧項目にホバー → 本文の該当ユニットをハイライト。
       item.addEventListener('mouseenter', function() {
         if (c.file !== currentFile() || !inCurrentView(c)) return;
-        var u = unitAtLine(rootEl(), c.startLine);
+        var u = startUnitOf(c);
         if (u) host.paint(u, 'flash', true);
       });
       item.addEventListener('mouseleave', function() {
@@ -954,10 +990,11 @@
   }
 
   // ── コピー（クリップボードへ 1 枚に畳む） ─────────────────────
-  // file → 開始行 の並び順。コピーと n/p ジャンプで共通に使う。
+  // file → 開始位置 の並び順。コピーと n/p ジャンプで共通に使う。同じ行のコメントは
+  // その行で前にある要素のものが先。
   function byFileLine(a, b) {
     if (a.file !== b.file) return a.file < b.file ? -1 : 1;
-    return (a.startLine || 0) - (b.startLine || 0);
+    return cmpPos(rangeStart(a), rangeStart(b));
   }
   function sortedComments() { return comments.slice().sort(byFileLine); }
 
@@ -1031,8 +1068,8 @@
   // 範囲全体を塗り、掴んだ側の端（anchor）に印を付ける。動かしている端（moving）には
   // 別途カーソル枠が付くので、両端が同じユニットの時は印を出さない（同じ要素に
   // .md-cmt-anchor と .md-cmt-kbcursor が乗ると後勝ちで枠が破線に化ける）。
-  function paintRange(units, anchor, moving, s, e) {
-    unitsInRange(units, s, e).forEach(function(u) { host.paint(u, 'selecting', true); });
+  function paintRange(units, anchor, moving) {
+    unitsInRange(units, rangeOf(anchor, moving)).forEach(function(u) { host.paint(u, 'selecting', true); });
     if (anchor && anchor !== moving) host.paint(anchor, 'anchor', true);
   }
   function setSelecting(u1, u2) {
@@ -1041,11 +1078,9 @@
     // kbMove / ホバーと同じ理由（掴み直したら e/x の対象もそこへ移す）。
     if (u2 !== kbCursor) { reviewId = null; scheduleHl(); landKbCursor(u2); }
     clearSelecting();
-    var s = Math.min(unitStart(u1), unitStart(u2));
-    var e = Math.max(unitEnd(u1), unitEnd(u2));
     // ドラッグ中は開始時スナップショット(dragUnits)を使い、mousemove ごとの全走査を避ける。
     var units = dragUnits || allUnits(rootEl());
-    paintRange(units, u1, u2, s, e);
+    paintRange(units, u1, u2);
   }
 
   // ── キーボード操作（マウス無しでコメント） ───────────────────
@@ -1080,15 +1115,13 @@
     host.paint(u, 'kbcursor', true);
     u.scrollIntoView({ block: 'nearest' });
     if (extend) {
-      var s = Math.min(unitStart(kbAnchor), unitStart(u));
-      var e = Math.max(unitEnd(kbAnchor), unitEnd(u));
       clearSelecting();
-      paintRange(kbUnits(), kbAnchor, u, s, e);
+      paintRange(kbUnits(), kbAnchor, u);
     }
   }
 
   // n/p ジャンプの着地点にカーソルも移す（e/x の対象を視覚的な現在地と一致させる）。
-  // 追加スクロールはしない（scrollToLine 側で済んでいる）。
+  // 追加スクロールはしない（landOn 側で済んでいる）。
   function landKbCursor(u) {
     if (!u) return;
     if (kbCursor) host.paint(kbCursor, 'kbcursor', false);
@@ -1267,7 +1300,7 @@
         // landKbCursor を使うのは、scrollIntoView でマウス移動中にビューが揺れないため。
         // reviewId を落とすのは kbMove と同じ理由（カーソルを手で動かしたら e/x の対象は
         // n/p の巡回対象ではなくカーソル位置にする）。landKbCursor 側では落とせない
-        // ——n/p 自身が reviewId を立てた直後に scrollToLine 経由で呼ぶため。
+        // ——n/p 自身が reviewId を立てた直後に landOn 経由で呼ぶため。
         if (moved && hu && hu !== kbCursor) { reviewId = null; scheduleHl(); landKbCursor(hu); }
         moveHandle(hu);
       },

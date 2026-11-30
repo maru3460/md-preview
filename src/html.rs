@@ -377,10 +377,21 @@ fn collect_code_text<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>>(
 /// 生 HTML ブロック（`<details>` / `<summary>` など）の開きタグに data-src-line を差し込む。
 /// pulldown はインライン HTML を Event::Html で素通しするため、アコーディオンのトグルは
 /// そのままだとコメント対象にならない。チャンク内の各開きタグの位置から行番号を算出して注入する。
+///
+/// `<details><summary>…` のように 1 行に並んだら、2 つ目から `data-src-nth` も足す
+/// （属性の意味は request.rs の `inject_src_lines` と同じ）。数えるのはこのチャンクの中の
+/// details / summary だけ——pulldown は生 HTML ブロックを行ごとのチャンクで渡すので、
+/// 1 行がチャンクをまたぐことはない。
+///
+/// md が自分で出す要素は数えない。`- <details>…` と書くと、外側の li と details が
+/// どちらも「その行の 1 番目」になり、details に付けたコメントの錨が li に落ちる。
+/// 数えるには md 側の開きタグも同じ行の勘定に入れる必要があり、ここだけでは足りない。
 fn inject_html_src_line(html: &str, base: usize, idx: &LineIndex<'_>) -> String {
     let mut out = String::with_capacity(html.len() + 32);
     let mut rest = html;
     let mut consumed = 0usize; // 元 html から消費したバイト数（行番号算出の起点）
+    let mut nth_line = 0usize;
+    let mut nth = 0usize;
     loop {
         let d = rest.find("<details");
         let s = rest.find("<summary");
@@ -412,6 +423,13 @@ fn inject_html_src_line(html: &str, base: usize, idx: &LineIndex<'_>) -> String 
                 if delim_ok {
                     let line = idx.line(base + consumed + pos);
                     out.push_str(&format!(" data-src-line=\"{}\"", line));
+                    if nth_line == line {
+                        nth += 1;
+                        out.push_str(&format!(" data-src-nth=\"{}\"", nth));
+                    } else {
+                        nth_line = line;
+                        nth = 1;
+                    }
                 }
                 consumed += after_tag;
                 rest = &rest[after_tag..];
@@ -1486,6 +1504,23 @@ mod tests {
         // 閉じタグを誤爆していないこと。
         assert!(body.contains("</details>"), "closing details missing: {body}");
         assert!(!body.contains("</details data-src-line"), "closing tag wrongly injected: {body}");
+        // 別々の行なので「何番目か」は付かない。
+        assert!(!body.contains("data-src-nth"), "nth on separate lines: {body}");
+    }
+
+    #[test]
+    fn details_summary_on_one_line_are_told_apart() {
+        let md = "<details><summary>x</summary>\n\nbody\n\n</details>\n\n<details><summary>y</summary>\n\n</details>\n";
+        let body = render_body(md);
+        assert!(
+            body.contains(r#"<details data-src-line="1"><summary data-src-line="1" data-src-nth="2">"#),
+            "first pair: {body}"
+        );
+        // 次の行では数え直す。
+        assert!(
+            body.contains(r#"<details data-src-line="7"><summary data-src-line="7" data-src-nth="2">"#),
+            "second pair: {body}"
+        );
     }
 
     #[test]

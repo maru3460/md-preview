@@ -1196,6 +1196,36 @@
   function unitEnd(u) {
     return u.dataset.srcEndLine ? parseInt(u.dataset.srcEndLine, 10) : unitStart(u);
   }
+  // 同じ行に並んだユニットのうち何番目か（1 始まり）。改行を入れずに出力された html では
+  // 1 行に見出しも段落も入るので、行番号だけでは見分けられない（#90）。サーバは 2 つ目から
+  // しか data-src-nth を付けないので、無ければ 1 番目。
+  // 整数として扱えない値（文書が自分で書いた 300 桁の数字など）は 1 番目とみなす。
+  // Infinity が混ざると位置の比較が NaN になる。
+  function unitNth(u) {
+    var n = parseInt(u.dataset.srcNth, 10);
+    return Number.isSafeInteger(n) && n > 1 ? n : 1;
+  }
+
+  // ── 位置（行, その行で何番目か） ──
+  // 位置は { line, nth } で、行・番号の順に比べる。1 行 1 ユニットの表示（md の大半・
+  // ソース表示）では番号は全部 1 なので、行だけで比べるのと同じ結果になる。
+  function cmpPos(a, b) { return a.line !== b.line ? a.line - b.line : a.nth - b.nth; }
+  // ユニットが占める位置の始まり。
+  function unitStartPos(u) { return { line: unitStart(u), nth: unitNth(u) }; }
+  // ユニットが占める位置の終わり。開きタグの位置だけで比べると、tr や blockquote のような
+  // 入れ物が幅の無い点になり、段落から tr の最初のセルまで選んだだけで tr ごと（=範囲の
+  // 外のセルまで）拾ってしまう。中にある最後のユニットの位置までを入れ物の幅とする。
+  // 複数行にまたがるユニット（md の段落・表）は、終わりの行の中のどこまでかを持たないので
+  // その行の最後までとする（中のユニットもその行までに収まる）。
+  function unitEndPos(u) {
+    if (unitEnd(u) !== unitStart(u)) return { line: unitEnd(u), nth: Infinity };
+    var inner = u.querySelectorAll('[data-src-line]');
+    if (!inner.length) return unitStartPos(u);
+    var last = inner[inner.length - 1];
+    return unitEnd(last) !== unitStart(last)
+      ? { line: unitEnd(last), nth: Infinity }
+      : unitStartPos(last);
+  }
 
   // scope 内の全 [data-src-line] ユニットを文書順の配列で返す。呼び出し側で 1 回
   // 取得して使い回せるよう、走査結果をそのまま渡す形にしてある。
@@ -1212,9 +1242,26 @@
   //
   // 見つからない（null）は「この表示にその行は無い」で、コメント側はそれを見て
   // 印を出さない判断に使う。読み位置の復元はもう一段粘る（下の nearestUnit）。
-  function unitAtLine(scope, line, units) {
-    if (!scope || !line) return null;
-    var exact = scope.querySelector('[data-src-line="' + line + '"]');
+  //
+  // nth（その行で何番目か）を渡すと、同じ行に並んだユニットからそれを選ぶ。この表示に
+  // その番号が無ければ（ソース表示は 1 行 1 ユニット・ファイルが書き換わった）行だけで探す。
+  // 1 番目は「番号を持たないもの」から先に探す。パーサが要素を並べ替えると（表の中に
+  // 書いた p が表の前へ出される）、文書順で最初の要素が 1 番目とは限らないため。
+  //
+  // セレクタを組み立てるのはここだけにする。line / nth は整数に限る——属性から読んだ値を
+  // そのまま入れると、文書が書いた `"]` で querySelector が例外を投げ、本文の差し替え
+  // （hydrate）ごと止まる。
+  function unitAtLine(scope, line, units, nth) {
+    if (!scope || !Number.isSafeInteger(line) || line < 1) return null;
+    var sel = '[data-src-line="' + line + '"]';
+    if (Number.isSafeInteger(nth) && nth > 1) {
+      var nthHit = scope.querySelector(sel + '[data-src-nth="' + nth + '"]');
+      if (nthHit) return nthHit;
+    } else {
+      var first = scope.querySelector(sel + ':not([data-src-nth])');
+      if (first) return first;
+    }
+    var exact = scope.querySelector(sel);
     if (exact) return exact;
     var best = null, bestSpan = Infinity;
     (units || allUnits(scope)).forEach(function(u) {
@@ -1972,6 +2019,10 @@
     dropScrollHold: dropScrollHold,
     unitStart: unitStart,
     unitEnd: unitEnd,
+    unitNth: unitNth,
+    cmpPos: cmpPos,
+    unitStartPos: unitStartPos,
+    unitEndPos: unitEndPos,
     allUnits: allUnits,
     unitAtLine: unitAtLine,
     isSidebarFocused: isSidebarFocused,

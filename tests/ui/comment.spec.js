@@ -541,6 +541,188 @@ test('iframe の中をクリック / ドラッグしてコメントを付けら�
   await expect(page.locator('.md-cmt-loc').first()).toContainText('page.html:5-6');
 });
 
+/// 改行を入れずに出力された html。2 行目に節がまるごと入っていて、見出し・段落・表の
+/// セルが全部「2 行目」になる（生成ツールが出す html によくある形。#90）。
+const ONE_LINE_HTML = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>oneline</title></head><body>\n' +
+  '<section><h2>前の節</h2><p>前の段落。</p><table><tr><td>セル A</td><td>セル B</td></tr></table>' +
+  '<h3>後ろの見出し</h3><p>後ろの段落。</p></section>\n' +
+  '</body></html>\n';
+
+/// 「全部コピー」の中身を捕まえる（WebKit ではクリップボードを読み出せないため）。
+async function captureCopy(page) {
+  await page.addInitScript(() => {
+    window.__copied = null;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: (t) => { window.__copied = t; return Promise.resolve(); } },
+    });
+  });
+}
+
+test('1 行に並んだ html の要素は、クリックしたものだけにコメントが付く', async ({ page }) => {
+  await captureCopy(page);
+  await withFixture('zz-oneline.html', ONE_LINE_HTML, async (name) => {
+    await openFolder(page);
+    await page.locator('.tree-item', { hasText: name }).click();
+    const frame = page.frameLocator('iframe.html-frame');
+    await expect(frame.locator('h3')).toContainText('後ろの見出し');
+    await page.evaluate(() => document.activeElement && document.activeElement.blur());
+    await page.keyboard.press('c');
+    await expect(page.locator('body')).toHaveClass(/md-cmt-mode/);
+
+    // 行の途中の見出しをクリック。入力欄は行の先頭（h2）ではなく、その見出しの下に出る。
+    await frame.locator('h3').click();
+    const pop = page.locator('#md-cmt-popover');
+    await expect(pop).toBeVisible();
+    const h3 = await frame.locator('h3').boundingBox();
+    const popBox = await pop.boundingBox();
+    expect(Math.abs(popBox.y - (h3.y + h3.height))).toBeLessThan(16);
+
+    await page.locator('.md-cmt-textarea').fill('見出しだけ');
+    await page.keyboard.press('Meta+Enter');
+    // 書き出す場所は今までどおりファイルの行。
+    await expect(page.locator('.md-cmt-loc').first()).toContainText(name + ':2');
+
+    // 💬 はその見出しの右上に乗る。
+    const badge = page.locator('.md-cmt-frame-overlay .md-cmt-badge');
+    await expect(badge).toHaveCount(1);
+    expect(Math.abs((await badge.boundingBox()).y - h3.y)).toBeLessThan(12);
+
+    // 引用はその見出しだけ。同じ行の前後の要素を混ぜない。
+    await page.keyboard.press('y');
+    await expect.poll(() => page.evaluate(() => window.__copied)).not.toBeNull();
+    const copied = await page.evaluate(() => window.__copied);
+    expect(copied).toContain(':2\n> 後ろの見出し\n\n見出しだけ');
+    expect(copied).not.toContain('前の節');
+    expect(copied).not.toContain('後ろの段落');
+
+    // 別のファイルへ行って戻っても、💬 は同じ見出しに付き直す（行の先頭へ戻らない）。
+    await page.locator('.tree-item', { hasText: 'a.md' }).first().click();
+    await expect(page.locator('#preview-pane .markdown-body')).toContainText('見出し A');
+    await page.locator('.tree-item', { hasText: name }).click();
+    await expect(frame.locator('h3')).toContainText('後ろの見出し');
+    await expect(badge).toHaveCount(1);
+    await expect.poll(async () => {
+      const b = await badge.boundingBox();
+      const h = await frame.locator('h3').boundingBox();
+      return b && h ? Math.abs(b.y - h.y) : Infinity;
+    }).toBeLessThan(12);
+  });
+});
+
+test('1 行に並んだ html でも、ドラッグで行の途中から行の途中までを選べる', async ({ page }) => {
+  await captureCopy(page);
+  await withFixture('zz-oneline.html', ONE_LINE_HTML, async (name) => {
+    await openFolder(page);
+    await page.locator('.tree-item', { hasText: name }).click();
+    const frame = page.frameLocator('iframe.html-frame');
+    await expect(frame.locator('h3')).toContainText('後ろの見出し');
+    await page.evaluate(() => document.activeElement && document.activeElement.blur());
+    await page.keyboard.press('c');
+    await expect(page.locator('body')).toHaveClass(/md-cmt-mode/);
+
+    // 2 つ目のセルから見出しまで。どちらも 2 行目の途中にある。
+    const cellB = await frame.locator('td', { hasText: 'セル B' }).boundingBox();
+    const h3 = await frame.locator('h3').boundingBox();
+    await page.mouse.move(cellB.x + 5, cellB.y + cellB.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h3.x + 5, h3.y + h3.height / 2, { steps: 5 });
+    await page.mouse.up();
+    await page.locator('.md-cmt-textarea').fill('セルから見出しまで');
+    await page.keyboard.press('Meta+Enter');
+    await expect(page.locator('.md-cmt-loc').first()).toContainText(name + ':2');
+
+    await page.keyboard.press('y');
+    await expect.poll(() => page.evaluate(() => window.__copied)).not.toBeNull();
+    const copied = await page.evaluate(() => window.__copied);
+    expect(copied).toContain(':2\n> セル B\n> 後ろの見出し\n\nセルから見出しまで');
+    expect(copied).not.toContain('セル A');
+    expect(copied).not.toContain('前の段落');
+    expect(copied).not.toContain('後ろの段落');
+  });
+});
+
+test('1 行に並んだ html で入れ物の途中まで選ぶと、入れ物ごとではなく中の要素までになる', async ({ page }) => {
+  await captureCopy(page);
+  await withFixture('zz-oneline.html', ONE_LINE_HTML, async (name) => {
+    await openFolder(page);
+    await page.locator('.tree-item', { hasText: name }).click();
+    const frame = page.frameLocator('iframe.html-frame');
+    await expect(frame.locator('h3')).toContainText('後ろの見出し');
+    await page.evaluate(() => document.activeElement && document.activeElement.blur());
+    await page.keyboard.press('c');
+    await expect(page.locator('body')).toHaveClass(/md-cmt-mode/);
+
+    // 段落から表の最初のセルまで。表の行（tr）は 2 つ目のセルまで広がっているので、
+    // 範囲に入らない——入ると範囲の外の「セル B」まで引用される。
+    const para = await frame.locator('p', { hasText: '前の段落' }).boundingBox();
+    const cellA = await frame.locator('td', { hasText: 'セル A' }).boundingBox();
+    await page.mouse.move(para.x + 5, para.y + para.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(cellA.x + 5, cellA.y + cellA.height / 2, { steps: 5 });
+    await page.mouse.up();
+    await page.locator('.md-cmt-textarea').fill('段落からセル A まで');
+    await page.keyboard.press('Meta+Enter');
+
+    await page.keyboard.press('y');
+    await expect.poll(() => page.evaluate(() => window.__copied)).not.toBeNull();
+    const copied = await page.evaluate(() => window.__copied);
+    expect(copied).toContain(':2\n> 前の段落。\n> セル A\n\n段落からセル A まで');
+    expect(copied).not.toContain('セル B');
+  });
+});
+
+test('md の入れ子のリストで、隣の項目のコメントを e / x の対象にしない', async ({ page }) => {
+  await withFixture('zz-nested.md', '- 親\n  - 子 A\n  - 子 B\n', async (name) => {
+    await openFolder(page);
+    await page.locator('.tree-item', { hasText: name }).click();
+    const childA = page.locator('#preview-pane li li', { hasText: '子 A' });
+    const childB = page.locator('#preview-pane li li', { hasText: '子 B' });
+    await expect(childB).toBeVisible();
+    await page.evaluate(() => document.activeElement && document.activeElement.blur());
+    await page.keyboard.press('c');
+    await expect(page.locator('body')).toHaveClass(/md-cmt-mode/);
+
+    await childB.click();
+    await page.locator('.md-cmt-textarea').fill('子 B へ');
+    await page.keyboard.press('Meta+Enter');
+    await expect(page.locator('.md-cmt-item')).toHaveCount(1);
+
+    // 子 A にカーソルを移して x。親の項目（1〜3 行目）は子 B の行も含むが、子 A の上で
+    // 消えてよいのは子 A のコメントだけ。
+    const a = await childA.boundingBox();
+    await page.mouse.move(a.x + 20, a.y + a.height / 2);
+    await expect(childA).toHaveClass(/md-cmt-kbcursor/);
+    await page.keyboard.press('x');
+    await expect(page.locator('.md-cmt-item')).toHaveCount(1);
+  });
+});
+
+test('文書が自分で書いた data-src-line が壊れていても、ファイルを移るとき止まらない', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  // md の生 HTML の div は行を振る対象ではないので、文書が書いた値がそのまま残る。
+  // セレクタに入れると壊れる値（`"]`）。
+  const md = '<div data-src-line="&quot;]">壊れた行番号</div>\n\n本文\n';
+  await withFixture('zz-badline.md', md, async (name) => {
+    await openFolder(page);
+    await page.locator('.tree-item', { hasText: name }).click();
+    await expect(page.locator('#preview-pane .markdown-body')).toContainText('本文');
+    await page.evaluate(() => document.activeElement && document.activeElement.blur());
+    // モードに入ると、画面の先頭のユニット（壊れた div）にカーソルが乗る。
+    await page.keyboard.press('c');
+    await expect(page.locator('body')).toHaveClass(/md-cmt-mode/);
+    await expect(page.locator('#preview-pane div.md-cmt-kbcursor')).toContainText('壊れた行番号');
+
+    // モードのまま別の md へ。新しい本文でカーソルを立て直すところで例外を出さない
+    // （出すと本文の差し替えごと止まり、移った先がロードエラーになる）。
+    await page.locator('.tree-item', { hasText: 'a.md' }).first().click();
+    await expect(page.locator('#preview-pane .markdown-body')).toContainText('見出し A');
+    await expect(page.locator('#preview-pane .md-cmt-kbcursor')).toHaveCount(1);
+    expect(errors).toEqual([]);
+  });
+});
+
 test('モード中は iframe の中のリンクで遷移しない', async ({ page }) => {
   await openFolder(page);
   await page.locator('.tree-item', { hasText: 'page.html' }).click();

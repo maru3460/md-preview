@@ -1141,6 +1141,19 @@ fn block_tag_end(bytes: &[u8], i: usize) -> Option<usize> {
 /// 静かにズレる**。属性なら要素に付いて回るし、JS が後から生成した DOM も最寄りの祖先の
 /// 行へ落とせる。
 ///
+/// 同じ行に 2 つ以上のブロック要素がある（改行を入れずに出力された html）ときは、
+/// 2 つ目から `data-src-nth="K"`（その行で K 番目）も足す。行番号だけだと 1 行に
+/// 並んだ要素を見分けられず、行の途中の見出しにコメントしても行の先頭の要素に付く（#90）。
+/// 1 つ目には付けない——1 行 1 要素の普通のページは配信物が今までと変わらない。
+///
+/// なぜ「何番目か」か: 行の中のバイト位置だと、同じ行の前の文字を 1 文字直すだけで
+/// ずれる。番号なら、同じ行の前にブロック要素が増減したときだけずれる。JS が受け取った
+/// DOM で同じ行のユニットを数え直す案は採らない——上の対応表の案と同じで、パーサの
+/// 組み替え（表の中に書いた `<p>` が表の前へ出される）で DOM の順がソースの順と食い違う。
+///
+/// `<template>` の中身のように DOM に入らない要素にも番号を振るので、番号は飛ぶことがある。
+/// JS 側は「次の番号があるか」で行の終わりを判定してはいけない。
+///
 /// バイト列で処理するので文字コードに依存しない（`inject_style_gate` と同じ筋）。
 fn inject_src_lines(bytes: Vec<u8>) -> Vec<u8> {
     if bytes.len() > STAMP_MAX_BYTES {
@@ -1148,6 +1161,9 @@ fn inject_src_lines(bytes: Vec<u8>) -> Vec<u8> {
     }
     let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 16);
     let mut line = 1usize;
+    // 直前に刻んだ行と、その行で刻んだ数。行は増える一方なので 1 組で足りる。
+    let mut nth_line = 0usize;
+    let mut nth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -1179,6 +1195,13 @@ fn inject_src_lines(bytes: Vec<u8>) -> Vec<u8> {
             Some(name_end) => {
                 out.extend_from_slice(&bytes[i..name_end]);
                 out.extend_from_slice(format!(r#" data-src-line="{line}""#).as_bytes());
+                if nth_line == line {
+                    nth += 1;
+                    out.extend_from_slice(format!(r#" data-src-nth="{nth}""#).as_bytes());
+                } else {
+                    nth_line = line;
+                    nth = 1;
+                }
                 out.extend_from_slice(&bytes[name_end..end]);
             }
             None => out.extend_from_slice(&bytes[i..end]),
@@ -1943,6 +1966,58 @@ mod tests {
         assert_eq!(out.matches("md:style-gate").count(), 1, "{out}");
         assert!(out.contains("<title></head></title>"), "{out}");
         assert!(out.contains("<link><script>/*md:style-gate*/void 0</script></head>"), "{out}");
+    }
+
+    #[test]
+    fn src_lines_number_blocks_sharing_a_line() {
+        // 1 行に並んだ要素は 2 つ目から「その行で何番目か」を持つ。行が変われば数え直す。
+        let out = inject_src_lines(b"<h2>A</h2><p>a</p><h3>B</h3>\n<p>b</p><p>c</p>".to_vec());
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(
+            s,
+            concat!(
+                r#"<h2 data-src-line="1">A</h2><p data-src-line="1" data-src-nth="2">a</p>"#,
+                r#"<h3 data-src-line="1" data-src-nth="3">B</h3>"#,
+                "\n",
+                r#"<p data-src-line="2">b</p><p data-src-line="2" data-src-nth="2">c</p>"#,
+            )
+        );
+    }
+
+    #[test]
+    fn src_lines_add_no_nth_when_each_line_has_one_block() {
+        let out = inject_src_lines(b"<h1>t</h1>\n<p>a</p>\n<p>b</p>".to_vec());
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("data-src-nth"), "{s}");
+    }
+
+    #[test]
+    fn src_lines_number_nested_blocks_in_document_order() {
+        // 入れ子も開きタグの順に数える（blockquote の中の p は blockquote の次）。
+        let out = inject_src_lines(b"<blockquote><p>x</p><p>y</p></blockquote>".to_vec());
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(
+            s,
+            concat!(
+                r#"<blockquote data-src-line="1"><p data-src-line="1" data-src-nth="2">x</p>"#,
+                r#"<p data-src-line="1" data-src-nth="3">y</p></blockquote>"#,
+            )
+        );
+    }
+
+    #[test]
+    fn src_lines_count_an_element_by_the_line_its_tag_starts_on() {
+        // 開きタグが行をまたいでも、数えるのはタグが始まった行。直後の行の要素は 1 番目に戻る。
+        let out = inject_src_lines(b"<p>a</p><p\nclass=x>b</p><p>c</p>".to_vec());
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(
+            s,
+            concat!(
+                r#"<p data-src-line="1">a</p><p data-src-line="1" data-src-nth="2""#,
+                "\n",
+                r#"class=x>b</p><p data-src-line="2">c</p>"#,
+            )
+        );
     }
 
     #[test]
