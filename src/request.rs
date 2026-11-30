@@ -990,10 +990,17 @@ fn inject_style_gate(bytes: Vec<u8>) -> Vec<u8> {
     }
 }
 
-/// この大きさを超える html には行を刻まない。属性を差し込むぶん配信バイトが膨らむ上、
-/// 受け取った側は 1 万件級のユニットを走査することになる。刻まなければ錨が 1 つも無い
-/// 表示のままなので、`comment.js` は「付けられない」案内に落ちる（壊れはしない）。
-const STAMP_MAX_BYTES: usize = 1_000_000;
+/// 刻むブロック要素がこの数を超える html には、1 つも刻まない。属性を差し込むぶん配信
+/// バイトが膨らむ上、受け取った側（`comment.js`）は本文が差し替わるたびにユニットを全部
+/// 走査する。ソース表示を 1 行 1 ユニットに包む上限（common.js の `SRC_WRAP_MAX_LINES`）と
+/// 揃えてある。刻まなければ錨が 1 つも無い表示のままなので、`comment.js` は「付けられない」
+/// 案内に落ちる（壊れはしない）。
+///
+/// ファイルのバイト数では測らない。どちらの心配も刻む要素の数で決まるので、`<script
+/// type="application/json">` に大きなデータを埋め込んだだけのページ（要素は数千個）まで
+/// 付けられなくなる。途中で止めて前半だけ刻むこともしない——後半だけ黙って付けられない
+/// ページになり、「付けられない」案内も出ない。
+const STAMP_MAX_UNITS: usize = 10_000;
 
 /// 行を刻む対象。**ブロック要素だけ**に絞る。`div` や `span` を入れてはいけない
 /// ——`closest('[data-src-line]')` が最内の要素を返して単語 1 個にコメントが付き、
@@ -1156,10 +1163,8 @@ fn block_tag_end(bytes: &[u8], i: usize) -> Option<usize> {
 ///
 /// バイト列で処理するので文字コードに依存しない（`inject_style_gate` と同じ筋）。
 fn inject_src_lines(bytes: Vec<u8>) -> Vec<u8> {
-    if bytes.len() > STAMP_MAX_BYTES {
-        return bytes;
-    }
     let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+    let mut stamped = 0usize;
     let mut line = 1usize;
     // 直前に刻んだ行と、その行で刻んだ数。行は増える一方なので 1 組で足りる。
     let mut nth_line = 0usize;
@@ -1193,6 +1198,10 @@ fn inject_src_lines(bytes: Vec<u8>) -> Vec<u8> {
             // 属性は**タグ名の直後**へ入れる。末尾（`>` の手前）に置くと、閉じていない
             // 引用符や `/` の付いた自己終了タグで属性の外へ落ちることがある。
             Some(name_end) => {
+                stamped += 1;
+                if stamped > STAMP_MAX_UNITS {
+                    return bytes;
+                }
                 out.extend_from_slice(&bytes[i..name_end]);
                 out.extend_from_slice(format!(r#" data-src-line="{line}""#).as_bytes());
                 if nth_line == line {
@@ -1823,10 +1832,28 @@ mod tests {
     }
 
     #[test]
-    fn src_lines_noop_for_huge_html() {
-        let mut src = b"<p>x</p>".to_vec();
-        src.resize(STAMP_MAX_BYTES + 1, b' ');
+    fn src_lines_noop_when_blocks_exceed_the_limit() {
+        // 上限を 1 つでも超えたら 1 つも刻まない（前半だけ刻まない）。
+        let src = b"<p>x</p>\n".repeat(STAMP_MAX_UNITS + 1);
         assert_eq!(inject_src_lines(src.clone()), src);
+    }
+
+    #[test]
+    fn src_lines_stamp_up_to_the_limit() {
+        let src = b"<p>x</p>\n".repeat(STAMP_MAX_UNITS);
+        assert_eq!(stamps(&inject_src_lines(src)).len(), STAMP_MAX_UNITS);
+    }
+
+    #[test]
+    fn src_lines_ignore_the_size_of_embedded_data() {
+        // 1MB を超えるデータを script に埋め込んでいても、刻む要素が少なければ刻む。
+        let mut src = b"<h1>t</h1>\n<script type=\"application/json\">".to_vec();
+        src.extend(std::iter::repeat(b'1').take(2_000_000));
+        src.extend_from_slice(b"</script>\n<p>x</p>");
+        assert_eq!(stamps(&inject_src_lines(src)), vec![
+            ("h1".to_string(), 1),
+            ("p".to_string(), 3),
+        ]);
     }
 
     #[test]

@@ -288,7 +288,7 @@
       bindDoc(d);
       if (navigatedAway(f, d)) return 'リンク先へ移っています（戻るとコメントできます）';
       if (d.querySelector('[data-src-line]')) return null;
-      // 掴める行が無い html。1MB 超で刻まなかった（request.rs の STAMP_MAX_BYTES）ほか、
+      // 掴める行が無い html。ブロック要素が多すぎて刻まなかった（request.rs の STAMP_MAX_UNITS）ほか、
       // ブロック要素を 1 つも持たないページ（div だけで組んだ SPA、DOM を JS で作るページ）
       // もここへ来る。どちらかを名指しすると片方で嘘になるので総称で言う。
       return 'この HTML には行コメントを付けられません';
