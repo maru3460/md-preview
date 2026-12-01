@@ -97,8 +97,17 @@
   var allUnits = MdCommon.allUnits;
   var unitAtLine = MdCommon.unitAtLine;
   var cmpPos = MdCommon.cmpPos;
-  var unitStartPos = MdCommon.unitStartPos;
   var unitEndPos = MdCommon.unitEndPos;
+  // 始まりの位置は要素ごとに覚えておく。貼り直し（redraw）はコメント 1 件ごとに全ユニットの
+  // 位置を比べるので、毎回属性を読み直すと「ユニット数 × コメント数」回の parseInt になる
+  // （5 万ユニット・30 件で 1 回の貼り直しが 140ms 台）。行番号は配信時やソースを包むときに
+  // 1 度だけ付くもので、付いた後に変わらない。
+  var startPosCache = new WeakMap();
+  function unitStartPos(u) {
+    var p = startPosCache.get(u);
+    if (!p) { p = MdCommon.unitStartPos(u); startPosCache.set(u, p); }
+    return p;
+  }
 
   // ── 範囲（コメントが指す位置の始まりと終わり） ──────────────────
   // 行だけでなく「その行で何番目のユニットか」も持つ。改行を入れずに出力された html は
